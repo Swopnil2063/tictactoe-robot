@@ -30,6 +30,12 @@ def choose_robot_symbol():
 # ---------- Setup ----------
 camera = cv2.VideoCapture(0)
 # Open the webcam once. The vision functions borrow it.
+cv2.namedWindow("Board camera")
+cv2.setWindowProperty("Board camera", cv2.WND_PROP_TOPMOST, 1)
+# Create the camera window right at the start and pin it ON TOP of all other windows,
+# so it never hides behind VS Code while you play.
+# "Board camera" must match the window name used in board_reader.py's show_camera.
+# WND_PROP_TOPMOST = "always on top", and 1 = turn it on.
 
 us = choose_robot_symbol()
 if us == "X":
