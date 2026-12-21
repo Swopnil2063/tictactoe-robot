@@ -153,3 +153,51 @@ def wait_for_one_valid_change(camera, known_board, symbol, required_square):
             paper_is_still = False
 
         # Step 3: what's different
+                # Step 3: what's different from the board we remember?
+        changed_squares = find_changed_squares(known_board, board_now)
+
+        # Step 4: if still and exactly ONE square changed, check the move.
+        if paper_is_still and len(changed_squares) == 1:
+            square = changed_squares[0]
+            if is_legal_move(known_board, board_now, square, symbol, required_square):
+                return square
+
+        # Step 5: remind the user every few seconds.
+        if time.time() - last_reminder_time >= message_every:
+            print("Waiting for a valid move... (camera sees", len(changed_squares), "changed squares)")
+            last_reminder_time = time.time()
+
+        # Step 6: show the camera (and quit on q).
+        show_camera(picture)
+
+
+# ---------- Self-test: only runs with "python vision/board_reader.py" ----------
+if __name__ == "__main__":
+    test_camera = cv2.VideoCapture(0)
+    known_board = [" "] * 9
+    expected_symbol = "X"
+
+    print("TEST: start with an EMPTY grid. Color one square at a time,")
+    print("alternating BLUE (X) and GREEN (O). Press q to stop.")
+    print()
+
+    for move_number in range(9):
+        if expected_symbol == "X":
+            color_name = "BLUE"
+        else:
+            color_name = "GREEN"
+
+        print("Move", move_number + 1, ": color any EMPTY square", color_name)
+        square = wait_for_one_valid_change(test_camera, known_board, expected_symbol, -1)
+        known_board[square] = expected_symbol
+        print("ACCEPTED:", expected_symbol, "in square", square + 1)
+        print(known_board)
+        print()
+
+        if expected_symbol == "X":
+            expected_symbol = "O"
+        else:
+            expected_symbol = "X"
+
+    test_camera.release()
+    cv2.destroyAllWindows()
