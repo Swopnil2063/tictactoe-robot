@@ -13,7 +13,7 @@ green_lowest = (30, 60, 100)
 green_highest = (75, 255, 255)
 # GREEN = O. Set for a light green highlighter.
 
-piece_threshold = 0.30      # a square must be at least 30% colored to count as a piece
+piece_threshold = 0.15     # a square must be at least 30% colored to count as a piece
 seconds_needed = 4.0        # the picture must stay unchanged this long to be trusted
 message_every = 5.0         # while waiting, print a reminder this often
 
