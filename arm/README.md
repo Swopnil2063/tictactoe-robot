@@ -37,6 +37,19 @@ python arm/jog_arm.py
 - Ctrl+C needs a working USB cable. If it doesn't work, unplug the 12 V.
 - A power loss or a motor shutting itself down can still drop the arm.
 
+## Saving the nine squares
+
+```powershell
+python arm/teach_squares.py
+```
+
+Torque must be off. Hold the arm by hand above a square, and the program saves the joint positions in `arm/square_positions.json`. It only reads from the motors.
+
+| Joint | + | - |
+| --- | --- | --- |
+| Base | robot's left | robot's right |
+| Shoulder, elbow, wrist | down | up |
+
 ## Test without the arm
 
 ```powershell
