@@ -14,7 +14,7 @@ import dynamixel_sdk as d
 sag={11:0,12:-15,13:12,14:-4}
 def fresh():
     S.clear()
-    for i,p in {11:2001,12:2219,13:1159,14:2973}.items():
+    for i,p in {11:2001,12:2219,13:1159,14:2973,15:2671}.items():
         S[i]={64:0,70:0,84:800,116:p,132:p,126:-84,146:30,48:4095,52:0,100:885,108:0,112:0}
 S={}; offs=[]; cfg={}
 class Port:
@@ -68,7 +68,7 @@ def run(name,ks,ans,reset=True,off=None,**c):
     print('\n#####',name)
     try: jog_arm.jog_arm()
     except SystemExit as e: print('END',e)
-    ok = (offs == ([11,12,13,14] if off else []))
+    ok = (offs == ([11,12,13,14,15] if off else []))
     print('RESULT', 'PASS' if ok else 'FAIL', '-', name)
     if not ok: failures.append(name)
 run('normal sag, release',off=True,ks=list('+++-bp q'),ans=['JOG','RELEASE'])

@@ -230,7 +230,8 @@ def go_to_square():
         control_loop(port, protocol, squares, goals)
         may_be_holding = False
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        # EOFError: on Windows, Ctrl+C at a typing prompt can sometimes arrive this way.
         print()
         print("EMERGENCY STOP")
         if may_be_holding:

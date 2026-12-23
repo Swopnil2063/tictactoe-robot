@@ -27,6 +27,7 @@ PROTOCOL_VERSION = 2.0
 
 # ---------- Motors ----------
 ARM_JOINTS = [11, 12, 13, 14]      # base, shoulder, elbow, wrist (gripper 15 is not used here)
+ALL_MOTORS = [11, 12, 13, 14, 15]   # the emergency stop turns off all five
 JOINT_NAMES = {11: "base", 12: "shoulder", 13: "elbow", 14: "wrist"}
 
 # ---------- Register addresses inside each motor ----------
@@ -301,13 +302,13 @@ def move_joint(port, protocol, goals, limits, motor_id, new_goal):
 # =====================================================================
 
 def turn_torque_off(port, protocol):
-    # Turns off all four joints right away. The arm falls if nothing supports it.
+    # Turns off all five motors right away. The arm falls if nothing supports it.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Ignore more Ctrl+C presses from here, so a second press can't interrupt this job.
     reset_connection(port)
 
     everything_off = True
-    for motor_id in ARM_JOINTS:
+    for motor_id in ALL_MOTORS:
         # Try every motor, even if one of them doesn't answer.
         try:
             write_register(port, protocol, motor_id, TORQUE_ENABLE, 1, 0)
@@ -318,7 +319,7 @@ def turn_torque_off(port, protocol):
             everything_off = False
 
     if everything_off:
-        print("Torque is off on all four joints.")
+        print("Torque is off on all five motors.")
     else:
         print("NOT every motor confirmed torque off. UNPLUG THE 12 V NOW.")
 
@@ -443,7 +444,8 @@ def jog_arm():
         keyboard_control(port, protocol, goals, limits)
         may_be_holding = False
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        # EOFError: on Windows, Ctrl+C at a typing prompt can sometimes arrive this way.
         # You pressed Ctrl+C: let go immediately, without asking.
         print()
         print("EMERGENCY STOP")

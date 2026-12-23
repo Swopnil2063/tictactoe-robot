@@ -76,13 +76,24 @@ def run(name, start, answers, should_release, faults=None):
     for number, motor_id in enumerate([11, 12, 13, 14]):
         motors[motor_id] = {64: 0, 70: 0, 84: 800, 116: start[number], 132: start[number],
                             126: 0, 146: 30}
+    motors[15] = {64: 1, 70: 0, 116: 2659, 132: 2659, 126: 0, 146: 30}
+    # The gripper starts ON here, to prove the emergency stop turns it off too.
     remaining = iter(answers)
-    builtins.input = lambda text="": next(remaining)
+
+    def fake_input(text=""):
+        answer = next(remaining)
+        if answer == "CTRL_C":
+            raise KeyboardInterrupt
+        if answer == "EOF":
+            raise EOFError
+        return answer
+
+    builtins.input = fake_input
     try:
         program.go_to_square()
     except StopIteration:
         pass
-    ok = torque_off_writes == ([11, 12, 13, 14] if should_release else [])
+    ok = torque_off_writes == ([11, 12, 13, 14, 15] if should_release else [])
     if base_seen and max(base_seen) - min(base_seen) > 1200:
         ok = False                     # the base must never spin a full turn
     return name, ok
@@ -115,8 +126,14 @@ for square in "123456789":
 check(run("tour of all squares, then release", NEAR_5, ["GO"] + ALL + ["q", "RELEASE"], True), close_to("5"))
 check(run("too far from any square", [1990, 1000, 2150, 2940], ["GO"], False), motors[11][64] == 0)
 check(run("shoulder blocked", NEAR_5, ["GO", "2"], False, {"blocked": 12}),
-      all(abs(motors[m][116] - motors[m][132]) <= 9 for m in motors))
+      all(abs(motors[m][116] - motors[m][132]) <= 9 for m in [11, 12, 13, 14]))
 check(run("Ctrl+C while moving", NEAR_5, ["GO", "9"], True, {"ctrl_c": 40}))
+check(run("Ctrl+C while waiting for a square", NEAR_5, ["GO", "2", "CTRL_C"], True),
+      all(motors[m][64] == 0 for m in motors))
+check(run("Ctrl+C at the prompt, as EOFError", NEAR_5, ["GO", "EOF"], True),
+      all(motors[m][64] == 0 for m in motors))
+check(run("Ctrl+C at the RELEASE question", NEAR_5, ["GO", "q", "CTRL_C"], True),
+      all(motors[m][64] == 0 for m in motors))
 check(run("bad input", NEAR_5, ["GO", "0", "x", "", "q", "RELEASE"], True))
 
 print()
