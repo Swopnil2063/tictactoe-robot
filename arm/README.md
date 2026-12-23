@@ -50,10 +50,19 @@ Torque must be off. Hold the arm by hand above a square, and the program saves t
 | Base | robot's left | robot's right |
 | Shoulder, elbow, wrist | down | up |
 
+## Moving to a square
+
+```powershell
+python arm/go_to_square.py
+```
+
+Hold the arm above square 5, type `GO`, then type a square number. It only visits the hover positions. Ctrl+C is still the emergency stop, and the arm falls.
+
 ## Test without the arm
 
 ```powershell
 python arm/tests/simulate_jog.py
+python arm/tests/simulate_go_to_square.py
 ```
 
-This uses fake motors. It does not prove the real arm is safe.
+These use fake motors. It does not prove the real arm is safe.

@@ -143,6 +143,13 @@ def teach_one_square(port, protocol, squares, name):
         print("The arm kept moving, so nothing was saved. Try this square again.")
         return
 
+    # The base motor also counts full turns, so the same angle can read 1804 or 5900
+    # (5900 - 4096 = 1804). Remove the extra turn, so all squares are easy to compare.
+    while position[0] >= 4048:
+        position[0] = position[0] - 4096
+    while position[0] < -48:
+        position[0] = position[0] + 4096
+
     squares[name] = position
     save_squares(squares)                  # save right away, so nothing is lost
     print("\aSAVED square", name, ":", position)      # \a makes a beep
