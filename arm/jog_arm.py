@@ -12,7 +12,7 @@ from serial import SerialException
 from dynamixel_sdk import PortHandler, PacketHandler
 
 # Reuse the register communication and configuration checks we already tested.
-from test_motor_hold import read_register
+from test_motor_hold import read_register, check_response
 from test_arm_sequence import write_register, inspect_and_save, read_starting_positions
 
 PORT_NAME = "COM7"
@@ -32,6 +32,7 @@ PRESENT_POSITION = 132
 STEP_COUNTS = 20             # 20 / 4096 * 360 = 1.76 degrees
 LOCAL_RANGE = 340            # About 30 degrees each way from the starting pose.
 POSITION_TOLERANCE = 8
+START_TOLERANCE = 3          # Tiny encoder jitter with torque OFF.
 MAX_DRIFT = 20
 MAX_CURRENT = 350           # Experimental stop threshold, not a hardware limit.
 MOVE_TIMEOUT = 3
@@ -108,7 +109,7 @@ def wait_until_settled(port, protocol, goals, enabled_ids,
     raise RuntimeError("Arm did not reach/hold its goal. Inspect before retrying.")
 
 
-def set_up_limits(port, protocol, original_settings, start_positions):
+def set_up_limits(port, protocol, original_settings):
     # Only change temporary RAM settings. Keep operating modes and offsets.
     for motor_id in ARM_JOINTS:
         for setting in original_settings[motor_id]:
@@ -125,9 +126,40 @@ def set_up_limits(port, protocol, original_settings, start_positions):
 
             write_register(port, protocol, motor_id, address, size, new_value)
 
-        # Match the goal to the current position BEFORE enabling torque.
-        write_register(port, protocol, motor_id, GOAL_POSITION, 4,
-                       start_positions[motor_id])
+
+def match_starting_goal(port, protocol, motor_id, reference, limits):
+    # With torque OFF the goal readback can follow small encoder changes.
+    # Read the position again immediately before enabling this joint.
+    if read_register(port, protocol, motor_id, TORQUE, 1) != 0:
+        raise RuntimeError("Expected torque OFF before matching goal.")
+    requested = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
+    if abs(requested - reference) > START_TOLERANCE:
+        raise RuntimeError("Motor shifted from its original position.")
+    if requested < limits[0] or requested > limits[1]:
+        raise RuntimeError("Starting goal outside allowed range.")
+
+    raw_value = requested
+    if raw_value < 0:
+        raw_value = raw_value + 2 ** 32
+    response = protocol.write4ByteTxRx(port, motor_id, GOAL_POSITION, raw_value)
+    communication_result = response[0]
+    motor_error = response[1]
+    check_response(communication_result, motor_error, protocol)
+
+    actual = read_register(port, protocol, motor_id, GOAL_POSITION, 4)
+    present = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
+    # Accept only tiny differences AND verify the goal is close to the
+    # live encoder reading. The ordinary movement writes remain exact.
+    if (abs(actual - requested) > START_TOLERANCE
+            or abs(present - reference) > START_TOLERANCE
+            or abs(actual - present) > START_TOLERANCE
+            or actual < limits[0] or actual > limits[1]):
+        raise RuntimeError("Motor " + str(motor_id) + " start mismatch: requested "
+                           + str(requested) + ", goal " + str(actual)
+                           + ", present " + str(present))
+    print("Motor", motor_id, "matched start:", requested,
+          "goal readback:", actual, "present:", present, flush=True)
+    return actual
 
 
 def get_jog_limits(port, protocol, start_positions):
@@ -292,18 +324,35 @@ def jog_arm():
         print("Starting positions:", goals)
 
         try:
-            set_up_limits(port, protocol, original_settings, goals)
+            set_up_limits(port, protocol, original_settings)
             enabled_ids = []
             for motor_id in ARM_JOINTS:
                 response = check_arm(port, protocol, goals, enabled_ids)
                 fresh_positions = response[0]
                 for joint_id in ARM_JOINTS:
-                    if abs(fresh_positions[joint_id] - goals[joint_id]) > 3:
+                    tolerance = START_TOLERANCE
+                    if joint_id in enabled_ids:
+                        tolerance = POSITION_TOLERANCE
+                    if abs(fresh_positions[joint_id] - goals[joint_id]) > tolerance:
                         raise RuntimeError("Arm shifted while enabling torque.")
 
+                # Refresh each goal immediately before its own torque enable.
+                matched_goal = match_starting_goal(
+                    port, protocol, motor_id, goals[motor_id], limits[motor_id]
+                )
+                goals[motor_id] = matched_goal
                 write_register(port, protocol, motor_id, TORQUE, 1, 1)
                 enabled_ids.append(motor_id)
+
+                # Confirm the goal stayed near the starting pose after enable.
+                active_goal = read_register(port, protocol, motor_id, GOAL_POSITION, 4)
+                if (abs(active_goal - matched_goal) > START_TOLERANCE
+                        or active_goal < limits[motor_id][0]
+                        or active_goal > limits[motor_id][1]):
+                    raise RuntimeError("Goal changed unexpectedly on torque enable.")
+                goals[motor_id] = active_goal
                 check_arm(port, protocol, goals, enabled_ids)
+                print("Torque ON:", motor_id, flush=True)
 
             wait_until_settled(port, protocol, goals, enabled_ids)
             keyboard_control(port, protocol, goals, limits)
