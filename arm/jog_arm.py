@@ -1,50 +1,29 @@
-# PURPOSE: Move the real arm in small, operator-controlled steps.
-# Start with motor 13 (elbow). Keep the other arm joints holding.
-# Keep a stable catch support in place, hands clear, and power cutoff accessible.
-# The empty gripper (motor 15) remains torque OFF.
-#
-# This is a first movement/calibration tool, not an XYZ controller.
-# Windows terminal: tap keys without pressing Enter.
+# Keyboard control for the four arm joints.
+# Ordinary movement timeout => pause at the measured pose, KEEP torque on.
+# Serious fault => no further jog commands; report the fault and keep reading.
+# ONLY an explicit Q then D requests torque OFF. A hardware/power fault can
+# remove torque regardless of Python, so an independent catch is essential.
 
 import time
 import msvcrt
-from serial import SerialException
 from dynamixel_sdk import PortHandler, PacketHandler
+from motor_io import (
+    PORT_NAME, BAUD_RATE, PROTOCOL_VERSION, ARM_JOINTS, ALL_IDS,
+    TORQUE, GOAL_POSITION, PRESENT_POSITION, PRESENT_CURRENT, START_TOLERANCE,
+    read_register, write_register, inspect_and_save, read_starting_positions,
+    get_jog_limits, set_up_limits, match_starting_goal, restore_settings,
+    supported_shutdown,
+)
 
-# Reuse the register communication and configuration checks we already tested.
-from test_motor_hold import read_register, check_response
-from test_arm_sequence import write_register, inspect_and_save, read_starting_positions
-
-PORT_NAME = "COM7"
-BAUD_RATE = 1000000
-PROTOCOL_VERSION = 2.0
-
-ARM_JOINTS = [11, 12, 13, 14]
-ALL_IDS = [11, 12, 13, 14, 15]
-TORQUE = 64
-GOAL_PWM = 100
-PROFILE_ACCELERATION = 108
-PROFILE_VELOCITY = 112
-GOAL_POSITION = 116
-PRESENT_CURRENT = 126
-PRESENT_POSITION = 132
-
-STEP_COUNTS = 20             # 20 / 4096 * 360 = 1.76 degrees
-LOCAL_RANGE = 340            # About 30 degrees each way from the starting pose.
-POSITION_TOLERANCE = 15      # About 1.32 degrees for coarse manual jogging.
-START_TOLERANCE = 3          # Tiny encoder jitter with torque OFF.
+STEP_COUNTS = 20
+POSITION_TOLERANCE = 15
 MAX_DRIFT = 20
-MAX_CURRENT = 350           # Experimental stop threshold, not a hardware limit.
+MAX_CURRENT = 350
 MOVE_TIMEOUT = 5
 
-# Base needs no gravity-lifting torque; increase the three pitch joints.
-PWM_LIMITS = {11: 88, 12: 354, 13: 354, 14: 354}
-PROFILE = {PROFILE_ACCELERATION: 1, PROFILE_VELOCITY: 5}
 
-
-def check_arm(port, protocol, expected_positions, enabled_ids,
-              moving_id=None, previous_goal=None):
-    # Monitor every motor while we wait for a keyboard command.
+def check_arm(port, protocol, goals, enabled_ids, moving_id=None, old_goal=None):
+    # Read all five motors. Only the selected joint may follow a changing goal.
     positions = {}
     currents = {}
 
@@ -53,30 +32,25 @@ def check_arm(port, protocol, expected_positions, enabled_ids,
         hardware_error = read_register(port, protocol, motor_id, 70, 1)
         current = read_register(port, protocol, motor_id, PRESENT_CURRENT, 2)
         position = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
-
         expected_torque = 0
         if motor_id in enabled_ids:
             expected_torque = 1
 
         if torque != expected_torque or hardware_error != 0:
-            raise RuntimeError("Unexpected torque or hardware error on motor " + str(motor_id))
+            raise RuntimeError("Motor " + str(motor_id) + " torque/hardware fault.")
         if abs(current) > MAX_CURRENT:
-            raise RuntimeError("Current threshold exceeded on motor " + str(motor_id)
-                               + ": raw current " + str(current))
+            raise RuntimeError("Motor " + str(motor_id) + " current threshold: " + str(current))
 
-        # The gripper is unpowered and we aren't commanding its position.
-        if motor_id != 15:
-            target = expected_positions[motor_id]
-            minimum = target - MAX_DRIFT
-            maximum = target + MAX_DRIFT
+        if motor_id in ARM_JOINTS:
+            minimum = goals[motor_id] - MAX_DRIFT
+            maximum = goals[motor_id] + MAX_DRIFT
             if motor_id == moving_id:
-                minimum = min(previous_goal, target) - MAX_DRIFT
-                maximum = max(previous_goal, target) + MAX_DRIFT
+                minimum = min(old_goal, goals[motor_id]) - MAX_DRIFT
+                maximum = max(old_goal, goals[motor_id]) + MAX_DRIFT
 
             if position < minimum or position > maximum:
-                raise RuntimeError("Unexpected position change on motor " + str(motor_id)
-                                   + ": goal " + str(target) + ", present " + str(position)
-                                   + ", raw current " + str(current))
+                raise RuntimeError("Motor " + str(motor_id) + " unexpected position "
+                                   + str(position) + ", goal " + str(goals[motor_id]))
 
         positions[motor_id] = position
         currents[motor_id] = current
@@ -84,14 +58,13 @@ def check_arm(port, protocol, expected_positions, enabled_ids,
     return positions, currents
 
 
-def wait_until_settled(port, protocol, goals, enabled_ids,
-                       moving_id=None, previous_goal=None):
-    start_time = time.monotonic()
-    settled_samples = 0
+def wait_for_goal(port, protocol, goals, enabled_ids, moving_id=None, old_goal=None):
+    # False means ordinary timeout; a communication/hardware fault raises an error.
+    end_time = time.monotonic() + MOVE_TIMEOUT
+    close_samples = 0
 
-    while time.monotonic() - start_time < MOVE_TIMEOUT:
-        response = check_arm(port, protocol, goals, enabled_ids,
-                             moving_id, previous_goal)
+    while time.monotonic() < end_time:
+        response = check_arm(port, protocol, goals, enabled_ids, moving_id, old_goal)
         positions = response[0]
         all_close = True
         for motor_id in ARM_JOINTS:
@@ -99,289 +72,267 @@ def wait_until_settled(port, protocol, goals, enabled_ids,
                 all_close = False
 
         if all_close:
-            settled_samples = settled_samples + 1
+            close_samples = close_samples + 1
         else:
-            settled_samples = 0
+            close_samples = 0
 
-        if settled_samples >= 3:
+        if close_samples >= 3:
             print("Positions:", positions, "Current (raw):", response[1], flush=True)
-            if moving_id is not None:
-                error_counts = positions[moving_id] - goals[moving_id]
-                print("Motor", moving_id, "position error (counts):", error_counts,
-                      flush=True)
-            return
+            return True
 
         time.sleep(0.05)
 
-    print("Last positions:", positions, "Current (raw):", response[1])
-    raise RuntimeError("Arm did not reach/hold its goal. Inspect before retrying.")
+    return False
 
 
-def set_up_limits(port, protocol, original_settings):
-    # Only change temporary RAM settings. Keep operating modes and offsets.
-    for motor_id in ARM_JOINTS:
-        for setting in original_settings[motor_id]:
-            address = setting[0]
-            size = setting[1]
-            old_value = setting[2]
-
-            if address == GOAL_PWM:
-                new_value = min(old_value, PWM_LIMITS[motor_id])
-                print("Motor", motor_id, "temporary Goal PWM:", new_value)
-            else:
-                new_value = PROFILE[address]
-                if old_value != 0:
-                    new_value = min(old_value, new_value)
-
-            write_register(port, protocol, motor_id, address, size, new_value)
-
-
-def match_starting_goal(port, protocol, motor_id, reference, limits):
-    # With torque OFF the goal readback can follow small encoder changes.
-    # Read the position again immediately before enabling this joint.
-    if read_register(port, protocol, motor_id, TORQUE, 1) != 0:
-        raise RuntimeError("Expected torque OFF before matching goal.")
-    requested = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
-    if abs(requested - reference) > START_TOLERANCE:
-        raise RuntimeError("Motor shifted from its original position.")
-    if requested < limits[0] or requested > limits[1]:
-        raise RuntimeError("Starting goal outside allowed range.")
-
-    raw_value = requested
-    if raw_value < 0:
-        raw_value = raw_value + 2 ** 32
-    response = protocol.write4ByteTxRx(port, motor_id, GOAL_POSITION, raw_value)
-    communication_result = response[0]
-    motor_error = response[1]
-    check_response(communication_result, motor_error, protocol)
-
-    actual = read_register(port, protocol, motor_id, GOAL_POSITION, 4)
-    present = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
-    # Accept only tiny differences AND verify the goal is close to the
-    # live encoder reading. The ordinary movement writes remain exact.
-    if (abs(actual - requested) > START_TOLERANCE
-            or abs(present - reference) > START_TOLERANCE
-            or abs(actual - present) > START_TOLERANCE
-            or actual < limits[0] or actual > limits[1]):
-        raise RuntimeError("Motor " + str(motor_id) + " start mismatch: requested "
-                           + str(requested) + ", goal " + str(actual)
-                           + ", present " + str(present))
-    print("Motor", motor_id, "matched start:", requested,
-          "goal readback:", actual, "present:", present, flush=True)
-    return actual
-
-
-def get_jog_limits(port, protocol, start_positions):
-    limits = {}
-    for motor_id in ARM_JOINTS:
-        start = start_positions[motor_id]
-        minimum = -1048575
-        maximum = 1048575
-
-        # Motors 12 and 14 use single-turn position mode.
-        if motor_id == 12 or motor_id == 14:
-            if start < 0 or start > 4095:
-                raise RuntimeError("Single-turn coordinate outside 0..4095.")
-            minimum = read_register(port, protocol, motor_id, 52, 4)
-            maximum = read_register(port, protocol, motor_id, 48, 4)
-
-        if start < minimum or start > maximum:
-            raise RuntimeError("Starting position outside electronic limits.")
-
-        # This local window limits our first experiment; it is NOT a measured
-        # mechanical travel limit. The operator still checks physical clearance.
-        limits[motor_id] = [max(minimum, start - LOCAL_RANGE),
-                            min(maximum, start + LOCAL_RANGE)]
-
-    return limits
-
-
-def move_one_step(port, protocol, goals, motor_id, target, limits):
+def move_joint(port, protocol, goals, motor_id, target, limits):
+    # One jog command changes ONE goal. It never changes Torque Enable.
     if target < limits[motor_id][0] or target > limits[motor_id][1]:
-        print("Local test range reached. No movement commanded.")
-        return False
+        print("Local test range reached. No command sent.")
+        return "rejected"
 
-    previous_goal = goals[motor_id]
-
-    # The other three goal positions stay exactly as they were.
+    old_goal = goals[motor_id]
     write_register(port, protocol, motor_id, GOAL_POSITION, 4, target)
     goals[motor_id] = target
+    print("Motor", motor_id, ":", old_goal, "->", target, flush=True)
 
-    print("Motor", motor_id, ":", previous_goal, "->", target, flush=True)
-    wait_until_settled(port, protocol, goals, ARM_JOINTS,
-                       motor_id, previous_goal)
-    return True
+    try:
+        reached = wait_for_goal(port, protocol, goals, ARM_JOINTS, motor_id, old_goal)
+    except KeyboardInterrupt:
+        reached = False
+        print("Operator requested pause during motion.")
+
+    if reached:
+        return "complete"
+
+    # The timeout itself is NOT a reason to release the arm.
+    # First verify the live feedback and the bounded motion envelope.
+    response = check_arm(port, protocol, goals, ARM_JOINTS, motor_id, old_goal)
+    actual = response[0][motor_id]
+
+    if actual < limits[motor_id][0] or actual > limits[motor_id][1]:
+        raise RuntimeError("Cannot hold: measured position outside local range.")
+
+    print("PAUSED: motor", motor_id, "target", target, "actual", actual, flush=True)
+    # Stop trying to reach the missed target by asking this joint to hold its
+    # measured position. Keep the other three goals and torque states unchanged.
+    # If feedback/write fails, the fault monitor handles it instead.
+    write_register(port, protocol, motor_id, GOAL_POSITION, 4, actual)
+    goals[motor_id] = actual
+    check_arm(port, protocol, goals, ARM_JOINTS)
+    print("Hold requested at measured position. Torque remains ON.")
+    print("Check clearance. B = undo if clear, C = resume, P = read, Q = shutdown request.")
+    return "paused"
 
 
-def keyboard_control(port, protocol, goals, limits):
-    selected_motor = 13
-    clear_of_plate = False
+def read_key():
+    if msvcrt.kbhit() == False:
+        return ""
+    key = msvcrt.getwch().lower()
+    # Discard repeated/queued keystrokes, so each command needs a fresh tap.
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+    return key
+
+
+def keyboard_control(port, protocol, goals, limits, original_settings):
+    selected = 13
     history = []
-    last_status_time = time.monotonic()
+    clear_of_plate = False
+    paused = False
+    shutdown_requested = False
+    last_print = time.monotonic() - 2
 
-    print("Elbow (13) selected. Tap + or - for one small step.")
-    print("c = confirm gripper is clear of plate; then 1/2/3/4 select joints.")
-    print("b = undo one step, p = print readings, q = quit at original goals.")
-    print("Ctrl+C = stop and disable torque. Keep catch support in place.")
+    print("Motor 13 selected. + / - = 20 counts.")
+    print("C = confirm clearance/resume; 1/2/3/4 = select joints; B = undo; P = readings.")
+    print("Q requests shutdown. D confirms ONLY when the arm is physically supported.")
+    print("Ctrl+C pauses; it no longer means torque OFF. Power cutoff for an emergency.")
 
     while True:
         response = check_arm(port, protocol, goals, ARM_JOINTS)
-        positions = response[0]
-        currents = response[1]
+        if time.monotonic() - last_print >= 2:
+            print("Holding:", response[0], "Current (raw):", response[1], flush=True)
+            last_print = time.monotonic()
 
-        # Show feedback during the hold, even if no key is pressed.
-        if time.monotonic() - last_status_time >= 2:
-            print("Holding:", positions, "Current (raw):", currents, flush=True)
-            last_status_time = time.monotonic()
-
-        if msvcrt.kbhit() == False:
-            time.sleep(0.05)
+        try:
+            key = read_key()
+        except KeyboardInterrupt:
+            paused = True
+            print("Paused by operator. Holding torque stays enabled.")
             continue
 
-        key = msvcrt.getwch().lower()
+        if key == "q":
+            shutdown_requested = True
+            print("Shutdown requested. Torque is STILL ON.")
+            print("When a stable support bears the arm's weight, press D to disable torque.")
+            print("Press C to cancel shutdown after confirming clearance.")
 
-        if key == "c":
+        elif key == "d" and shutdown_requested:
+            return supported_shutdown(port, protocol, original_settings)
+
+        elif key == "p":
+            print("Positions:", response[0], "Current (raw):", response[1])
+
+        elif key == "c":
+            shutdown_requested = False
             clear_of_plate = True
-            print("Other joints unlocked. Check clearance before each step.")
+            paused = False
+            print("Motion unlocked. Check the path before every jog.")
+
+        elif shutdown_requested:
+            if key != "":
+                print("Awaiting D (supported shutdown) or C (cancel).")
 
         elif key in ["1", "2", "3", "4"]:
-            new_motor = 10 + int(key)
-            if new_motor != 13 and clear_of_plate == False:
-                print("Lift gripper clear first and press c.")
+            requested = 10 + int(key)
+            if requested == 13 or clear_of_plate:
+                selected = requested
+                print("Selected motor", selected)
             else:
-                selected_motor = new_motor
-                print("Selected motor", selected_motor)
+                print("Lift clear of plate first; then press C.")
 
         elif key in ["+", "=", "-"]:
+            if paused:
+                print("Paused. Inspect, then C to resume, or B to undo if clear.")
+                continue
             change = STEP_COUNTS
             if key == "-":
                 change = -STEP_COUNTS
-            old_goal = goals[selected_motor]
-            new_goal = old_goal + change
-
-            moved = move_one_step(port, protocol, goals, selected_motor,
-                                  new_goal, limits)
-            if moved:
-                history.append([selected_motor, old_goal])
+            previous = goals[selected]
+            result = move_joint(port, protocol, goals, selected, previous + change, limits)
+            if result != "rejected":
+                history.append([selected, previous])
+            if result == "paused":
+                paused = True
 
         elif key == "b":
             if len(history) == 0:
                 print("Already at starting goals.")
             else:
                 last_move = history[-1]
-                motor_id = last_move[0]
-                old_goal = last_move[1]
-                moved = move_one_step(port, protocol, goals, motor_id,
-                                      old_goal, limits)
-                if moved:
+                result = move_joint(port, protocol, goals, last_move[0], last_move[1], limits)
+                if result == "complete":
                     history.pop()
+                if result == "paused":
+                    paused = True
                 if len(history) == 0:
                     clear_of_plate = False
-                    selected_motor = 13
-                    print("Returned along original path. Elbow selected.")
+                    selected = 13
+                    print("Returned along the commanded path. Check physical support.")
 
-        elif key == "p":
-            print("Positions:", positions, "Current (raw):", response[1])
-
-        elif key == "q":
-            if len(history) == 0:
-                print("Original goals restored. Disabling torque.")
-                return
-            print("Press b to undo each move until the arm is resting again.")
-            print("Ctrl+C stops immediately; the catch support must be in place.")
-
-        # Discard queued keys to avoid several unwanted movements after a tap.
-        while msvcrt.kbhit():
-            msvcrt.getwch()
+        time.sleep(0.05)
 
 
-def stop_and_restore(port, protocol, original_settings):
-    all_off = True
+def fault_monitor(port, protocol, original_settings, error):
+    # No automatic collective torque release, no re-enable and no movement
+    # writes after a hard fault. A hardware fault may already have removed torque.
+    print("FAULT - movement locked:", error, flush=True)
+    print("Torque may still be ON. Keep hands clear and the catch in place.")
+    print("The last commanded goal may still be active. If motion is unexpected,")
+    print("a motor is stalled/heating, or force is unsafe, cut 12 V with the catch in place.")
+    print("Q then D requests torque OFF only after the arm is supported.")
+    shutdown_requested = False
+    last_print = time.monotonic() - 2
 
-    # Try every joint even if one reply fails.
-    for motor_id in ALL_IDS:
+    while True:
         try:
-            write_register(port, protocol, motor_id, TORQUE, 1, 0)
-        except (RuntimeError, SerialException, OSError) as error:
-            print("Torque OFF not confirmed motor", motor_id, error)
-            all_off = False
+            if time.monotonic() - last_print >= 2:
+                for motor_id in ALL_IDS:
+                    try:
+                        torque = read_register(port, protocol, motor_id, TORQUE, 1)
+                        position = read_register(port, protocol, motor_id, PRESENT_POSITION, 4)
+                        current = read_register(port, protocol, motor_id, PRESENT_CURRENT, 2)
+                        print("Motor", motor_id, "torque", torque, "position", position,
+                              "current (raw)", current, flush=True)
+                    except Exception as read_error:
+                        print("Motor", motor_id, "feedback unavailable:", read_error, flush=True)
+                last_print = time.monotonic()
 
-    if all_off == False:
-        print("CUT 12 V NOW: torque OFF not verified on every motor.")
-        return
-
-    print("Torque OFF verified on all motors.")
-    for motor_id in ARM_JOINTS:
-        for setting in original_settings[motor_id]:
-            write_register(port, protocol, motor_id,
-                           setting[0], setting[1], setting[2])
-    print("Original PWM and profile settings restored.")
+            key = read_key()
+            if key == "q":
+                shutdown_requested = True
+                print("When securely supported, press D to release torque.")
+            elif key == "d" and shutdown_requested:
+                return supported_shutdown(port, protocol, original_settings)
+            elif key != "":
+                print("Motion stays locked after a fault. Q then D for supported shutdown.")
+            time.sleep(0.1)
+        except KeyboardInterrupt:
+            print("FAULT: torque state may be active. Q then D when supported.")
 
 
 def jog_arm():
-    print("Secure the base. Empty gripper. Independent catch support stays in place.")
-    print("Start in a comfortable supported pose with clearance for a tiny elbow motion.")
-    print("Do not jog into the plate or a mechanical stop. Hands clear; cutoff ready.")
-    if input("Type JOG to enable controlled movement: ") != "JOG":
+    print("Secure the base; inspect the arm after any fall; empty gripper.")
+    print("Keep a stable independent catch under the arm, allowing tiny movements.")
+    print("The support is needed even if torque is on: a power/fault event may release it.")
+    if input("Type JOG to start from a supported pose: ") != "JOG":
         return
 
     port = PortHandler(PORT_NAME)
     protocol = PacketHandler(PROTOCOL_VERSION)
     port_open = False
+    settings = None
+    setup_started = False
+    torque_possible = False
+    off_verified = False
 
     try:
         port_open = port.openPort()
         if port_open == False or port.setBaudRate(BAUD_RATE) == False:
             raise RuntimeError("Could not open/configure port.")
 
-        original_settings = inspect_and_save(port, protocol)
+        settings = inspect_and_save(port, protocol)
         goals = read_starting_positions(port, protocol)
         limits = get_jog_limits(port, protocol, goals)
         print("Starting positions:", goals)
 
-        try:
-            set_up_limits(port, protocol, original_settings)
-            enabled_ids = []
-            for motor_id in ARM_JOINTS:
-                response = check_arm(port, protocol, goals, enabled_ids)
-                fresh_positions = response[0]
-                for joint_id in ARM_JOINTS:
-                    tolerance = START_TOLERANCE
-                    if joint_id in enabled_ids:
-                        tolerance = POSITION_TOLERANCE
-                    if abs(fresh_positions[joint_id] - goals[joint_id]) > tolerance:
-                        raise RuntimeError("Arm shifted while enabling torque.")
+        setup_started = True
+        set_up_limits(port, protocol, settings)
+        enabled = []
+        for motor_id in ARM_JOINTS:
+            response = check_arm(port, protocol, goals, enabled)
+            for joint_id in ARM_JOINTS:
+                tolerance = START_TOLERANCE
+                if joint_id in enabled:
+                    tolerance = POSITION_TOLERANCE
+                if abs(response[0][joint_id] - goals[joint_id]) > tolerance:
+                    raise RuntimeError("Joint shifted during initialization.")
 
-                # Refresh each goal immediately before its own torque enable.
-                matched_goal = match_starting_goal(
-                    port, protocol, motor_id, goals[motor_id], limits[motor_id]
-                )
-                goals[motor_id] = matched_goal
-                write_register(port, protocol, motor_id, TORQUE, 1, 1)
-                enabled_ids.append(motor_id)
+            matched = match_starting_goal(port, protocol, motor_id,
+                                          goals[motor_id], limits[motor_id])
+            goals[motor_id] = matched
+            # Even a lost reply may mean the enable command reached the hardware.
+            torque_possible = True
+            write_register(port, protocol, motor_id, TORQUE, 1, 1)
+            enabled.append(motor_id)
+            active_goal = read_register(port, protocol, motor_id, GOAL_POSITION, 4)
+            if (abs(active_goal - matched) > START_TOLERANCE
+                    or active_goal < limits[motor_id][0]
+                    or active_goal > limits[motor_id][1]):
+                raise RuntimeError("Goal changed unexpectedly on torque enable.")
+            goals[motor_id] = active_goal
+            check_arm(port, protocol, goals, enabled)
+            print("Torque ON:", motor_id, flush=True)
 
-                # Confirm the goal stayed near the starting pose after enable.
-                active_goal = read_register(port, protocol, motor_id, GOAL_POSITION, 4)
-                if (abs(active_goal - matched_goal) > START_TOLERANCE
-                        or active_goal < limits[motor_id][0]
-                        or active_goal > limits[motor_id][1]):
-                    raise RuntimeError("Goal changed unexpectedly on torque enable.")
-                goals[motor_id] = active_goal
-                check_arm(port, protocol, goals, enabled_ids)
-                print("Torque ON:", motor_id, flush=True)
+        if wait_for_goal(port, protocol, goals, enabled) == False:
+            raise RuntimeError("Initial pose did not settle.")
+        off_verified = keyboard_control(port, protocol, goals, limits, settings)
 
-            wait_until_settled(port, protocol, goals, enabled_ids)
-            keyboard_control(port, protocol, goals, limits)
-
-        finally:
-            stop_and_restore(port, protocol, original_settings)
-
-    except KeyboardInterrupt:
-        print("Stopped by operator. Verify torque OFF.")
-    except (RuntimeError, SerialException, OSError) as error:
-        print("Test stopped:", error)
-        print("If torque OFF was not confirmed, cut power.")
+    except (Exception, KeyboardInterrupt) as error:
+        if torque_possible:
+            off_verified = fault_monitor(port, protocol, settings, error)
+        else:
+            print("Startup stopped before torque activation:", error)
+            if setup_started:
+                try:
+                    restore_settings(port, protocol, settings)
+                except Exception as restore_error:
+                    print("Settings restoration incomplete:", restore_error)
     finally:
+        # Closing the serial port is NOT the same as disabling torque.
+        # Do not put torque-off commands here: that caused the previous fall.
+        if torque_possible and off_verified == False:
+            print("WARNING: Torque OFF not verified. Physically support arm and cut power if needed.")
         if port_open:
             port.closePort()
 
