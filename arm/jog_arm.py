@@ -37,7 +37,8 @@ MAX_DRIFT = 20
 MAX_CURRENT = 350           # Experimental stop threshold, not a hardware limit.
 MOVE_TIMEOUT = 3
 
-PWM_LIMITS = {11: 88, 12: 177, 13: 177, 14: 177}
+# Base needs no gravity-lifting torque; increase the three pitch joints.
+PWM_LIMITS = {11: 88, 12: 354, 13: 354, 14: 354}
 PROFILE = {PROFILE_ACCELERATION: 1, PROFILE_VELOCITY: 5}
 
 
@@ -60,7 +61,8 @@ def check_arm(port, protocol, expected_positions, enabled_ids,
         if torque != expected_torque or hardware_error != 0:
             raise RuntimeError("Unexpected torque or hardware error on motor " + str(motor_id))
         if abs(current) > MAX_CURRENT:
-            raise RuntimeError("Current threshold exceeded on motor " + str(motor_id))
+            raise RuntimeError("Current threshold exceeded on motor " + str(motor_id)
+                               + ": raw current " + str(current))
 
         # The gripper is unpowered and we aren't commanding its position.
         if motor_id != 15:
@@ -72,7 +74,9 @@ def check_arm(port, protocol, expected_positions, enabled_ids,
                 maximum = max(previous_goal, target) + MAX_DRIFT
 
             if position < minimum or position > maximum:
-                raise RuntimeError("Unexpected position change on motor " + str(motor_id))
+                raise RuntimeError("Unexpected position change on motor " + str(motor_id)
+                                   + ": goal " + str(target) + ", present " + str(position)
+                                   + ", raw current " + str(current))
 
         positions[motor_id] = position
         currents[motor_id] = current
@@ -119,6 +123,7 @@ def set_up_limits(port, protocol, original_settings):
 
             if address == GOAL_PWM:
                 new_value = min(old_value, PWM_LIMITS[motor_id])
+                print("Motor", motor_id, "temporary Goal PWM:", new_value)
             else:
                 new_value = PROFILE[address]
                 if old_value != 0:
@@ -208,6 +213,7 @@ def keyboard_control(port, protocol, goals, limits):
     selected_motor = 13
     clear_of_plate = False
     history = []
+    last_status_time = time.monotonic()
 
     print("Elbow (13) selected. Tap + or - for one small step.")
     print("c = confirm gripper is clear of plate; then 1/2/3/4 select joints.")
@@ -217,6 +223,12 @@ def keyboard_control(port, protocol, goals, limits):
     while True:
         response = check_arm(port, protocol, goals, ARM_JOINTS)
         positions = response[0]
+        currents = response[1]
+
+        # Show feedback during the hold, even if no key is pressed.
+        if time.monotonic() - last_status_time >= 2:
+            print("Holding:", positions, "Current (raw):", currents, flush=True)
+            last_status_time = time.monotonic()
 
         if msvcrt.kbhit() == False:
             time.sleep(0.05)
