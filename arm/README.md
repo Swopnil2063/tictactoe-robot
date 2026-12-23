@@ -56,7 +56,7 @@ Torque must be off. Hold the arm by hand above a square, and the program saves t
 python arm/go_to_square.py
 ```
 
-Hold the arm above square 5, type `GO`, then type a square number. It only visits the hover positions. Ctrl+C is still the emergency stop, and the arm falls.
+Hold the arm above square 5, type `GO`, then type a square number. It only hovers. `u` and `d` change the height by 10 mm, from 0 to 40 mm above the taught height. Ctrl+C is still the emergency stop, and the arm falls.
 
 ## Test without the arm
 

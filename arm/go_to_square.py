@@ -1,7 +1,7 @@
 # PURPOSE: type a square number, and the arm moves above that square by itself.
 #
 # It uses the positions you taught in teach_squares.py.
-# It only visits the HOVER positions (about 4 cm up). It never goes down to the plate,
+# It only hovers above the squares. It never goes down to the plate,
 # and it doesn't use the gripper yet.
 #
 # Same safety rule as jog_arm.py: torque off = the arm FALLS.
@@ -16,9 +16,12 @@ import time
 from serial import SerialException
 from dynamixel_sdk import PortHandler, PacketHandler
 
+from arm_math import raise_position
+
 # Reuse the functions that already work in jog_arm.py.
 from jog_arm import (
     PORT_NAME, BAUD_RATE, PROTOCOL_VERSION, ARM_JOINTS, JOINT_NAMES,
+    MIN_POSITION_LIMIT, MAX_POSITION_LIMIT,
     GOAL_POSITION, PRESENT_CURRENT, PRESENT_POSITION,
     PROFILE_VELOCITY, PROFILE_ACCELERATION, MAX_CURRENT,
     read_register, write_register, read_positions, find_problems,
@@ -27,6 +30,10 @@ from jog_arm import (
 
 THIS_FOLDER = os.path.dirname(os.path.abspath(__file__))
 SAVE_FILE = os.path.join(THIS_FOLDER, "square_positions.json")
+
+START_HEIGHT_MM = 20               # hover this much higher than where you taught the squares
+HEIGHT_STEP_MM = 10                # u and d change the height by this much
+MAX_HEIGHT_MM = 40                 # square 9 gets close to fully stretched above this
 
 FULL_TURN = 4096                   # counts in one full turn
 MAX_START_DISTANCE = 200           # counts (about 18 degrees): must start this close to a square
@@ -76,6 +83,25 @@ def fix_base_turns(saved_base, base_now):
 def get_target(squares, name, positions_now):
     target = dict(squares[name])           # a copy, so the saved numbers don't change
     target[11] = fix_base_turns(target[11], positions_now[11])
+    return target
+
+
+def get_raised_target(port, protocol, squares, name, positions_now, height_mm):
+    # The saved square, lifted by height_mm. Returns None if the arm can't do it.
+    target = raise_position(get_target(squares, name, positions_now), height_mm)
+    if target is None:
+        print("Square", name, "is out of reach at that height.")
+        return None
+
+    # The shoulder and wrist also have limits stored inside the motors.
+    for motor_id in [12, 14]:
+        lowest = read_register(port, protocol, motor_id, MIN_POSITION_LIMIT, 4)
+        highest = read_register(port, protocol, motor_id, MAX_POSITION_LIMIT, 4)
+        # Stay clear of the limit, to leave room for the sag correction.
+        if (target[motor_id] < lowest + MAX_CORRECTION
+                or target[motor_id] > highest - MAX_CORRECTION):
+            print("Square", name, "is past the", JOINT_NAMES[motor_id], "limit at that height.")
+            return None
     return target
 
 
@@ -200,30 +226,63 @@ def print_result(port, protocol, goals, target, positions_before):
 #  Main
 # =====================================================================
 
+def visit_square(port, protocol, squares, goals, name, height_mm):
+    # Moves above one square, then corrects the sag. Returns True if it worked.
+    target = get_raised_target(port, protocol, squares, name, goals, height_mm)
+    if target is None:
+        return False
+
+    print("Moving to square", name, "| raised", height_mm, "mm")
+    if not move_to(port, protocol, goals, target):
+        return False
+
+    positions_before = read_positions(port, protocol)
+    correct_sag(port, protocol, goals, target)
+    print("Arrived above square", name)
+    print_result(port, protocol, goals, target, positions_before)
+    return True
+
+
 def control_loop(port, protocol, squares, goals):
+    height_mm = START_HEIGHT_MM
+    square_now = None                      # we haven't visited a square yet
+
     while True:
-        problems = find_problems(port, protocol, goals)
-        for problem in problems:
+        for problem in find_problems(port, protocol, goals):
             print("WARNING:", problem)
 
         print()
-        answer = input("Go to square (1-9), or q to finish: ").strip().lower()
+        print("Raised", height_mm, "mm above the taught height.")
+        answer = input("Square 1-9, u = higher, d = lower, q = finish: ").strip().lower()
 
         if answer == "q":
             if release_arm(port, protocol):
                 return
-        elif answer not in squares:
-            print("That square isn't saved. Type a saved square number, or q.")
+            continue
+
+        # Work out which square and which height you asked for.
+        new_height = height_mm
+        name = answer
+        if answer == "u" or answer == "d":
+            if square_now is None:
+                print("Go to a square first.")
+                continue
+            name = square_now
+            if answer == "u":
+                new_height = height_mm + HEIGHT_STEP_MM
+            else:
+                new_height = height_mm - HEIGHT_STEP_MM
+            if new_height < 0 or new_height > MAX_HEIGHT_MM:
+                print("The height can only be from 0 to", MAX_HEIGHT_MM, "mm.")
+                continue
+
+        if name not in squares:
+            print("Type a saved square number, u, d or q.")
         elif len(find_problems(port, protocol, goals)) > 0:
             print("Not moving while there is a problem. Support the arm and press q.")
-        else:
-            target = get_target(squares, answer, goals)
-            print("Moving to square", answer, "...")
-            if move_to(port, protocol, goals, target):
-                print("Arrived above square", answer)
-                positions_before = read_positions(port, protocol)
-                correct_sag(port, protocol, goals, target)
-                print_result(port, protocol, goals, target, positions_before)
+        elif visit_square(port, protocol, squares, goals, name, new_height):
+            square_now = name
+            height_mm = new_height
 
 
 def go_to_square():

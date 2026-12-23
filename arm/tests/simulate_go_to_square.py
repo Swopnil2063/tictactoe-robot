@@ -65,6 +65,7 @@ import go_to_square as program
 
 program.load_squares = lambda: {
     name: {11: n[0], 12: n[1], 13: n[2], 14: n[3]} for name, n in SAVED.items()}
+program.START_HEIGHT_MM = 0        # these tests compare with the taught positions
 failures = []
 
 
@@ -75,7 +76,7 @@ def run(name, start, answers, should_release, faults=None):
     base_seen.clear()
     for number, motor_id in enumerate([11, 12, 13, 14]):
         motors[motor_id] = {64: 0, 70: 0, 84: 800, 116: start[number], 132: start[number],
-                            126: 0, 146: 30}
+                            126: 0, 146: 30, 48: 4095, 52: 0}
     motors[15] = {64: 1, 70: 0, 116: 2659, 132: 2659, 126: 0, 146: 30}
     # The gripper starts ON here, to prove the emergency stop turns it off too.
     remaining = iter(answers)
@@ -141,6 +142,51 @@ check(run("Ctrl+C at the prompt, as EOFError", NEAR_5, ["GO", "EOF"], True),
 check(run("Ctrl+C at the RELEASE question", NEAR_5, ["GO", "q", "CTRL_C"], True),
       all(motors[m][64] == 0 for m in motors))
 check(run("bad input", NEAR_5, ["GO", "0", "x", "", "q", "RELEASE"], True))
+
+# ---------- Height ----------
+from arm_math import raise_position
+import math
+
+
+def gripper(p):
+    # Forward: joint numbers -> (distance out, height, tilt) in mm and counts.
+    k = 2 * math.pi / 4096
+    lean = (p[12] - 2048) * k + math.atan2(24, 128)
+    drop = (p[12] + p[13] - 4064) * k
+    return (130.23 * math.sin(lean) + 124 * math.cos(drop),
+            130.23 * math.cos(lean) - 124 * math.sin(drop), p[12] + p[13] + p[14])
+
+
+all_good = True
+raised = {}
+for height in [0, 10, 20, 30, 40]:
+    for name, p in program.load_squares().items():
+        before = gripper(p)
+        lifted = raise_position(p, height)
+        after = gripper(lifted)
+        raised[(name, height)] = lifted
+        if (abs(after[0] - before[0]) > 0.5 or abs(after[1] - before[1] - height) > 0.5
+                or after[2] != before[2] or lifted[11] != p[11]):
+            all_good = False
+check(("lifting goes straight up and keeps the tilt", all_good))
+
+no_dips = True
+for height in [0, 20, 40]:
+    for a in SAVED:
+        for b in SAVED:
+            first, last = raised[(a, height)], raised[(b, height)]
+            ends = min(gripper(first)[1], gripper(last)[1])
+            for part in range(21):
+                middle = {m: first[m] + (last[m] - first[m]) * part / 20 for m in first}
+                if gripper(middle)[1] < ends - 5:
+                    no_dips = False
+check(("no dips between squares", no_dips))
+
+program.START_HEIGHT_MM = 20
+check(run("up, down and limits", NEAR_5, ["GO", "u", "9", "u", "u", "u", "d", "1", "q", "RELEASE"], True),
+      all(abs(motors[m][132] - raised[("1", 30)][m]) <= 3 for m in [12, 13, 14]))
+check(run("raised tour with sag", NEAR_5, ["GO"] + ALL, False, {"sag": SAG}),
+      all(abs(motors[m][132] - raised[("5", 20)][m]) <= 3 for m in [12, 13, 14]))
 
 print()
 if failures:
