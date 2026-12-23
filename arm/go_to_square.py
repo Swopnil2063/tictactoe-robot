@@ -34,6 +34,9 @@ MAX_BASE_MOVE = 1200               # counts (about 105 degrees): more than any r
 COUNTS_PER_STEP = 5                # how far the goal moves each time around the loop (speed)
 STEP_PAUSE = 0.03                  # seconds between those tiny goal changes
 MAX_LAG = 120                      # counts: further behind than this = something is blocking it
+MAX_CORRECTION = 60                # counts (about 5 degrees): most we will ever aim higher/lower
+CORRECTION_ROUNDS = 4              # how many times to look and adjust after arriving
+CLOSE_ENOUGH = 3                   # counts (about 0.3 degrees)
 MOTOR_VELOCITY = 25                # the motor's own speed limit, about 5.7 RPM
 MOTOR_ACCELERATION = 5
 
@@ -153,12 +156,44 @@ def move_to(port, protocol, goals, target):
     return True
 
 
-def print_errors(port, protocol, goals):
+def correct_sag(port, protocol, goals, target):
+    # Gravity makes each joint stop a little below its goal.
+    # The fix is like throwing a ball at a target: if you keep landing low, aim higher.
+    #
+    # target = where we really want the joint (the saved position)
+    # goals  = what we TELL the motor
+    # Example: target 2000, but the joint stops at 2013 (13 too low).
+    #          Tell the motor 1987 instead, and it stops at about 2000.
+    for round_number in range(CORRECTION_ROUNDS):
+        positions = read_positions(port, protocol)
+        changed = False
+
+        for motor_id in ARM_JOINTS:
+            miss = target[motor_id] - positions[motor_id]
+            if abs(miss) > CLOSE_ENOUGH:
+                new_goal = goals[motor_id] + miss
+
+                # Never aim more than MAX_CORRECTION away from the real target.
+                new_goal = max(new_goal, target[motor_id] - MAX_CORRECTION)
+                new_goal = min(new_goal, target[motor_id] + MAX_CORRECTION)
+
+                goals[motor_id] = new_goal
+                write_register(port, protocol, motor_id, GOAL_POSITION, 4, new_goal)
+                changed = True
+
+        if not changed:
+            return
+        time.sleep(0.5)                            # let the arm move and settle
+
+
+def print_result(port, protocol, goals, target, positions_before):
+    # Shows how far each joint was from the saved position, before and after correcting.
     positions = read_positions(port, protocol)
     for motor_id in ARM_JOINTS:
-        print("  ", JOINT_NAMES[motor_id], "| goal", goals[motor_id],
-              "| position", positions[motor_id],
-              "| error", positions[motor_id] - goals[motor_id])
+        print("  ", JOINT_NAMES[motor_id],
+              "| off by", positions_before[motor_id] - target[motor_id],
+              "-> now", positions[motor_id] - target[motor_id],
+              "| aimed", goals[motor_id] - target[motor_id], "to fix it")
 
 
 # =====================================================================
@@ -186,7 +221,9 @@ def control_loop(port, protocol, squares, goals):
             print("Moving to square", answer, "...")
             if move_to(port, protocol, goals, target):
                 print("Arrived above square", answer)
-                print_errors(port, protocol, goals)
+                positions_before = read_positions(port, protocol)
+                correct_sag(port, protocol, goals, target)
+                print_result(port, protocol, goals, target, positions_before)
 
 
 def go_to_square():

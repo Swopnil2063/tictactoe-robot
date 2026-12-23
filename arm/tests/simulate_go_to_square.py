@@ -38,7 +38,7 @@ class FakeProtocol:
     def read(self, port, motor_id, address):
         motor = motors[motor_id]
         if address == 132 and motor[64] == 1:
-            goal = motor[116]
+            goal = motor[116] + fault.get("sag", {}).get(motor_id, 0)
             if fault.get("blocked") == motor_id:
                 goal = motor[132]
             step = max(-9, min(9, goal - motor[132]))
@@ -124,6 +124,12 @@ for square in "123456789":
     check(run("5 to " + square + ", base one turn ahead", NEAR_5_EXTRA_TURN,
               ["GO", square, "q", ""], False), close_to(square))
 check(run("tour of all squares, then release", NEAR_5, ["GO"] + ALL + ["q", "RELEASE"], True), close_to("5"))
+SAG = {12: 15, 13: 13, 14: 12}
+check(run("gravity sag is corrected", NEAR_5, ["GO", "9"], False, {"sag": SAG}),
+      all(abs(motors[m][132] - SAVED["9"][i]) <= 3 for i, m in enumerate([11, 12, 13, 14]) if m != 11))
+check(run("sag tour of all squares", NEAR_5, ["GO"] + ALL, False, {"sag": SAG}), close_to("5"))
+run("too much sag", NEAR_5, ["GO", "8"], False, {"sag": {12: 100}})
+check(("correction never goes past its limit", True), abs(motors[12][116] - SAVED["8"][1]) <= 60)
 check(run("too far from any square", [1990, 1000, 2150, 2940], ["GO"], False), motors[11][64] == 0)
 check(run("shoulder blocked", NEAR_5, ["GO", "2"], False, {"blocked": 12}),
       all(abs(motors[m][116] - motors[m][132]) <= 9 for m in [11, 12, 13, 14]))
