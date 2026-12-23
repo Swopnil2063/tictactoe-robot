@@ -65,7 +65,13 @@ def write_register(port, protocol, motor_id, address, size, value):
 
     actual_value = read_register(port, protocol, motor_id, address, size)
     if actual_value != value:
-        raise RuntimeError("Write verification failed for motor " + str(motor_id))
+        # Show the exact register and both values so we can diagnose a mismatch.
+        raise RuntimeError(
+            "Write verification failed for motor " + str(motor_id)
+            + ", register " + str(address)
+            + ": requested " + str(value)
+            + ", read back " + str(actual_value)
+        )
 
 
 def read_starting_positions(port, protocol):
