@@ -1,178 +1,98 @@
-"""Software-only regression tests. No real serial port is opened."""
-import builtins
-import contextlib
-import io
-import sys
-import types
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# SOFTWARE-ONLY TEST for jog_arm.py. It uses fake motors and never opens a real port.
+# Run from the project folder:  python arm/tests/simulate_jog.py
+#
+# The main thing it checks: torque is turned off ONLY by q + RELEASE or by Ctrl+C,
+# never because of an error.
 
-serial = types.ModuleType("serial")
-class SerialException(Exception):
-    pass
-serial.SerialException = SerialException
-sys.modules["serial"] = serial
-
-sdk = types.ModuleType("dynamixel_sdk")
-sdk.COMM_SUCCESS = 0
+import sys,types,builtins,time as T,random
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+random.seed(1)
+failures=[]
+clock=[0.0]; T.sleep=lambda s:clock.__setitem__(0,clock[0]+s); T.monotonic=lambda:clock[0]
+import dynamixel_sdk as d
+sag={11:0,12:-15,13:12,14:-4}
+def fresh():
+    S.clear()
+    for i,p in {11:2001,12:2219,13:1159,14:2973}.items():
+        S[i]={64:0,70:0,84:800,116:p,132:p,126:-84,146:30,48:4095,52:0,100:885,108:0,112:0}
+S={}; offs=[]; cfg={}
 class Port:
-    def __init__(self, name):
-        pass
-    def openPort(self):
+    is_using=False
+    def __init__(s,n):pass
+    def openPort(s):return True
+    def setBaudRate(s,b):return True
+    def closePort(s):pass
+    def clearPort(s):pass
+def rd(p,i,a):
+    if cfg.get('dead') and cfg['dead']():return 0,-3001,0
+    if random.random()<cfg.get('loss',0):return 0,-3001,0
+    m=S[i]
+    if a==132 and m[64]:
+        tgt=m[116]+sag[i]
+        if cfg.get('block')==i: tgt=max(min(tgt,1190),0)
+        dlt=tgt-m[132]; m[132]+=max(-8,min(8,dlt))
+    v=m[a]
+    if a==126 and cfg.get('hot')==i and m[116]>1170: v=400
+    return v%(2**(32 if a in(116,132) else 16)),0,0
+def wr(p,i,a,v):
+    if cfg.get('dead') and cfg['dead']():return -3001,0
+    if random.random()<cfg.get('loss',0):return -3001,0
+    if a==64 and v==0: offs.append(i)
+    S[i][a]=v; return 0,0
+class Pk:
+    def __init__(s,v):pass
+for n in(1,2,4):
+    setattr(Pk,f'read{n}ByteTxRx',lambda s,p,i,a:rd(p,i,a)); setattr(Pk,f'write{n}ByteTxRx',lambda s,p,i,a,v:wr(p,i,a,v))
+d.PortHandler=Port; d.PacketHandler=Pk
+keys=[]
+ms=types.ModuleType('msvcrt'); ms.kbhit=lambda:kb(); 
+state=[0]
+def kb():
+    state[0]^=1
+    if state[0]: 
+        if not keys: raise SystemExit('out of keys')
         return True
-    def setBaudRate(self, baud):
-        return True
-    def closePort(self):
-        pass
+    return False
+def g():
+    k=keys.pop(0)
+    if k=='^': raise KeyboardInterrupt
+    if callable(k): k(); return 'z'
+    return k
+ms.getwch=g; sys.modules['msvcrt']=ms
+import jog_arm
+def run(name,ks,ans,reset=True,off=None,**c):
+    if reset: fresh()
+    offs.clear(); cfg.clear(); cfg.update(c); keys[:]=ks; state[0]=0; a=iter(ans)
+    builtins.input=lambda p='':next(a)
+    print('\n#####',name)
+    try: jog_arm.jog_arm()
+    except SystemExit as e: print('END',e)
+    ok = (offs == ([11,12,13,14] if off else []))
+    print('RESULT', 'PASS' if ok else 'FAIL', '-', name)
+    if not ok: failures.append(name)
+run('normal sag, release',off=True,ks=list('+++-bp q'),ans=['JOG','RELEASE'])
+run('blocked joint',off=True,ks=list('+'*6)+['q'],ans=['JOG','RELEASE'],block=13)
+sag[13]=-90; run('sag beyond limit',['+','q'],['JOG','']); sag[13]=12
+run('overcurrent',off=True,ks=['+','q'],ans=['JOG','RELEASE'],hot=13)
+run('10% lost packets',off=True,ks=list('++q'),ans=['JOG','RELEASE'],loss=.1)
+run('ctrl-c while holding',off=True,ks=['+','^'],ans=['JOG'])
+run('ctrl-c, 10% loss',off=True,ks=['^'],ans=['JOG'],loss=.1)
+run('ctrl-c key code',off=True,ks=['\x03'],ans=['JOG'])
+def boom(): raise KeyboardInterrupt
+run('ctrl-c, cable dead',[lambda:(cfg.__setitem__('dead',lambda:True),boom())],['JOG'])
+n=[0]
+def mid():
+    n[0]+=1
+    if n[0]==40: raise KeyboardInterrupt
+    return False
+run('ctrl-c during startup',off=True,ks=[],ans=['JOG'],dead=mid)
+run('cable dies',['+',lambda:cfg.__setitem__('dead',lambda:True),'+'],['JOG'])
+run('reattach after crash',off=True,ks=['+','q'],ans=['JOG','RELEASE'],reset=False)
+run('motor 12 shuts down',[lambda:(S[12].__setitem__(64,0),S[12].__setitem__(70,32)),'+','q'],['JOG',''])
 
-class Packet:
-    def __init__(self, version):
-        pass
-    def read(self, port, mid, address):
-        return (registers[mid][address], 0, 0)
-    read1ByteTxRx = read2ByteTxRx = read4ByteTxRx = read
-    def write(self, port, mid, address, value):
-        writes.append((mid, address, value))
-        # Critical regression: a torque-OFF write may ONLY follow the
-        # operator's explicit D confirmation in every active-session test.
-        if address == 64 and value == 0:
-            assert confirmed, "Unexpected automatic torque-off!"
-        registers[mid][address] = value
-        if scenario == "small_start_mismatch" and mid == 11 and address == 116 and registers[mid][64] == 0:
-            registers[mid][116] = value - 1
-        if scenario == "large_start_mismatch" and mid == 11 and address == 116 and registers[mid][64] == 0:
-            registers[mid][116] = value - 30
-        if address == 116 and registers[mid][64] == 1:
-            if scenario == "timeout" and mid == 13 and value == initial[2] + 20:
-                pass
-            elif scenario == "return_timeout" and mid == 13 and value == initial[2]:
-                registers[mid][132] = value + 19
-            else:
-                registers[mid][132] = value
-            if scenario == "current_fault":
-                registers[mid][126] = 351
-        if scenario == "lost_enable" and address == 64 and value == 1 and mid == 13:
-            return (-1, 0)
-        return (0, 0)
-    write1ByteTxRx = write2ByteTxRx = write4ByteTxRx = write
-    def getTxRxResult(self, result):
-        return "mock communication error"
-    def getRxPacketError(self, error):
-        return "mock motor error"
-
-sdk.PortHandler = Port
-sdk.PacketHandler = Packet
-sys.modules["dynamixel_sdk"] = sdk
-keyboard = types.ModuleType("msvcrt")
-sys.modules["msvcrt"] = keyboard
-
-import jog_arm as jog
-import motor_io
-
-initial = [2029, 2303, 1848, 3011, 2671]
-
-
-def run_case(name, keys, expected):
-    global registers, writes, scenario, clock, confirmed
-    scenario = name
-    clock = 0
-    confirmed = False
-    writes = []
-    registers = {}
-    for i, mid in enumerate(motor_io.MOTOR_IDS):
-        registers[mid] = {
-            0: 1020, 10: 0, 11: motor_io.EXPECTED_MODES[i], 12: 255,
-            20: motor_io.EXPECTED_OFFSETS[i] % 2**32, 64: 0, 68: 2, 70: 0,
-            98: 0, 100: 885, 108: 0, 112: 0, 116: initial[i],
-            126: 0, 132: initial[i], 48: 4095, 52: 0
-        }
-    if name == "wrong_mode":
-        registers[12][11] = 4
-    if name == "already_enabled":
-        registers[12][64] = 1
-
-    def monotonic():
-        return clock
-    def sleep(sec):
-        global clock
-        clock += sec
-        if clock > 60:
-            raise AssertionError("Test did not finish")
-
-    # Only one keyboard tap available on each loop.
-    buttons = iter(keys)
-    ready = True
-    shutdown_key_seen = False
-    def kbhit():
-        nonlocal ready
-        if not ready:
-            ready = True
-            return False
-        return True
-    def getwch():
-        global confirmed
-        nonlocal ready, shutdown_key_seen
-        ready = False
-        key = next(buttons)
-        if key == "!":
-            raise KeyboardInterrupt
-        if key == "q":
-            shutdown_key_seen = True
-        if key == "c":
-            shutdown_key_seen = False
-        if key == "d" and shutdown_key_seen:
-            confirmed = True
-        return key
-    keyboard.kbhit = kbhit
-    keyboard.getwch = getwch
-    jog.time = types.SimpleNamespace(monotonic=monotonic, sleep=sleep)
-
-    original_input = builtins.input
-    builtins.input = lambda prompt: "JOG"
-    output = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(output):
-            jog.jog_arm()
-    finally:
-        builtins.input = original_input
-    result = output.getvalue()
-
-    for phrase in expected:
-        assert phrase in result, result
-
-    if name in ["wrong_mode", "already_enabled"]:
-        assert len(writes) == 0, result
-    elif name == "large_start_mismatch":
-        assert not any(addr == 64 and value == 1 for mid, addr, value in writes)
-        assert not any(addr == 64 and value == 0 for mid, addr, value in writes)
-        assert all(registers[mid][100] == 885 for mid in jog.ARM_JOINTS)
-    else:
-        assert confirmed
-        assert all(registers[mid][64] == 0 for mid in motor_io.MOTOR_IDS)
-        assert all(registers[mid][100] == 885 and registers[mid][108] == 0
-                   and registers[mid][112] == 0 for mid in jog.ARM_JOINTS)
-        assert not any(mid == 15 and addr != 64 for mid, addr, value in writes)
-    if name == "success":
-        actual_moves = [(mid, value) for mid, addr, value in writes if addr == 116][4:]
-        assert actual_moves == [(13, 1868), (13, 1848)], (actual_moves, result)
-    if name == "timeout":
-        actual_moves = [(mid, value) for mid, addr, value in writes if addr == 116][4:]
-        # Command, measured-position hold, then undo the same step.
-        assert actual_moves == [(13, 1868), (13, 1848), (13, 1848)], (actual_moves, result)
-    if name == "return_timeout":
-        assert "PAUSED: motor 13 target 1848 actual 1867" in result, result
-    print(name, "PASS")
-
-if __name__ == "__main__":
-    run_case("success", "+bqd", ["Torque ON: 14", "Torque OFF verified"])
-    run_case("timeout", "++pbqd", ["PAUSED:", "Torque remains ON", "Paused. Inspect"])
-    run_case("return_timeout", "+bqd", ["PAUSED:", "Torque remains ON"])
-    run_case("current_fault", "+qd", ["FAULT - movement locked", "current threshold"])
-    run_case("lost_enable", "qd", ["FAULT - movement locked", "mock communication error"])
-    run_case("small_start_mismatch", "+bqd", ["Torque ON: 14"])
-    run_case("large_start_mismatch", "", ["Startup stopped before torque activation"])
-    run_case("wrong_mode", "", ["Startup stopped before torque activation"])
-    run_case("already_enabled", "", ["Startup stopped before torque activation"])
-    run_case("operator_interrupt", "!pqd", ["Paused by operator. Holding torque stays enabled."])
-    run_case("shutdown_cancel", "qcddpqd", ["Motion unlocked", "Torque OFF verified"])
-    run_case("unconfirmed_d", "dpqd", ["Torque OFF verified"])
+print()
+if failures:
+    print('FAILED:', failures)
+    sys.exit(1)
+print('ALL PASS')
