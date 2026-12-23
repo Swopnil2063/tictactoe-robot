@@ -31,11 +31,11 @@ PRESENT_POSITION = 132
 
 STEP_COUNTS = 20             # 20 / 4096 * 360 = 1.76 degrees
 LOCAL_RANGE = 340            # About 30 degrees each way from the starting pose.
-POSITION_TOLERANCE = 8
+POSITION_TOLERANCE = 15      # About 1.32 degrees for coarse manual jogging.
 START_TOLERANCE = 3          # Tiny encoder jitter with torque OFF.
 MAX_DRIFT = 20
 MAX_CURRENT = 350           # Experimental stop threshold, not a hardware limit.
-MOVE_TIMEOUT = 3
+MOVE_TIMEOUT = 5
 
 # Base needs no gravity-lifting torque; increase the three pitch joints.
 PWM_LIMITS = {11: 88, 12: 354, 13: 354, 14: 354}
@@ -105,6 +105,10 @@ def wait_until_settled(port, protocol, goals, enabled_ids,
 
         if settled_samples >= 3:
             print("Positions:", positions, "Current (raw):", response[1], flush=True)
+            if moving_id is not None:
+                error_counts = positions[moving_id] - goals[moving_id]
+                print("Motor", moving_id, "position error (counts):", error_counts,
+                      flush=True)
             return
 
         time.sleep(0.05)
